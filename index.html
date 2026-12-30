@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111315">
+<title>My FLAC Player</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111315;color:#eee;font:15px system-ui,sans-serif;padding-bottom:190px}
+header{position:sticky;top:0;background:#111315;padding:12px 16px;z-index:2}
+input{width:100%;padding:11px 14px;border-radius:8px;border:1px solid #333;background:#1c1f22;color:#eee;font:inherit}
+button{background:#1c1f22;color:#eee;border:0;border-radius:20px;padding:9px 14px;font:inherit;cursor:pointer}
+button.on{background:#1db954;color:#000}
+nav{display:flex;gap:8px;margin-top:10px;overflow-x:auto}
+nav button{white-space:nowrap}
+main{padding:0 16px}
+.row{display:flex;align-items:center;gap:12px;padding:8px 0;cursor:pointer}
+.row .art{width:48px;height:48px;border-radius:6px;background:#2a2e32;object-fit:cover;flex:none;display:grid;place-items:center}
+.row .info{flex:1;min-width:0}
+.row b,.row small,#now b,#now small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row small,#now small,.muted{color:#999}
+.row.playing b{color:#1db954}
+#player{position:fixed;left:0;right:0;bottom:0;background:#181a1d;border-top:1px solid #2a2e32;padding:10px 16px calc(10px + env(safe-area-inset-bottom))}
+#seek{padding:0;border:0;accent-color:#1db954}
+#controls{display:flex;justify-content:center;gap:8px;margin-top:6px}
+#setup{max-width:420px;margin:60px auto;padding:0 16px;display:grid;gap:12px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+
+<section id="setup">
+  <h2>My FLAC Player</h2>
+  <p class="muted">Paste your Google OAuth Client ID (see README), then sign in.</p>
+  <input id="clientId" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off">
+  <button id="signin" class="on">Sign in with Google</button>
+  <p id="setupMsg" class="muted"></p>
+</section>
+
+<div id="app" hidden>
+  <header>
+    <input id="search" type="search" placeholder="Search songs, artists, albums">
+    <nav>
+      <button data-view="songs" class="on">Songs</button>
+      <button data-view="albums">Albums</button>
+      <button data-view="artists">Artists</button>
+      <button data-view="playlists">Playlists</button>
+      <button data-view="queue">Queue</button>
+      <button id="relogin">Sign in again</button>
+    </nav>
+  </header>
+  <main id="list"></main>
+  <div id="player">
+    <div id="now"><b id="title">Nothing playing</b><small id="artist"></small></div>
+    <input id="seek" type="range" min="0" max="1000" value="0">
+    <small class="muted" id="time">0:00 / 0:00</small>
+    <div id="controls">
+      <button id="shuffle">Shuffle</button>
+      <button id="prev" aria-label="Previous">⏮</button>
+      <button id="play" class="on" aria-label="Play or pause">▶</button>
+      <button id="next" aria-label="Next">⏭</button>
+      <button id="repeat">Repeat</button>
+    </div>
+  </div>
+</div>
+<audio id="audio"></audio>
+
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script>
+const $ = id => document.getElementById(id);
+const audio = $('audio');
+const API = 'https://www.googleapis.com/drive/v3/files';
+let token = '', tokenClient, songs = [], covers = {};
+let view = 'songs', filter = null, queue = [], pos = -1, shuffle = false, repeat = false;
+let requestNo = 0;
+const cache = new Map();   // song id -> Promise of blob URL
+
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+let playlists = store.get('playlists', {});
+$('clientId').value = store.get('clientId', '');
+
+function signIn() {
+  const id = $('clientId').value.trim();
+  if (!id) return $('setupMsg').textContent = 'Enter your Client ID first.';
+  if (!window.google) return $('setupMsg').textContent = 'Google sign-in is still loading. Try again.';
+  store.set('clientId', id);
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: id,
+    scope: 'https://www.googleapis.com/auth/drive.readonly',
+    callback: async r => {
+      if (r.error) return $('setupMsg').textContent = 'Sign-in failed: ' + r.error;
+      token = r.access_token;
+      if (!songs.length) await loadLibrary();
+    }
+  });
+  tokenClient.requestAccessToken();
+}
+$('signin').onclick = signIn;
+$('relogin').onclick = () => tokenClient.requestAccessToken();
+
+async function drive(url) {
+  const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+  if (res.status === 401) throw new Error('Session expired. Tap "Sign in again".');
+  if (!res.ok) throw new Error('Drive error ' + res.status);
+  return res;
+}
+
+async function listFiles(q) {
+  let files = [], page = '';
+  do {
+    const p = new URLSearchParams({ q, pageSize: 1000, fields: 'nextPageToken,files(id,name)' });
+    if (page) p.set('pageToken', page);
+    const data = await (await drive(API + '?' + p)).json();
+    files = files.concat(data.files);
+    page = data.nextPageToken;
+  } while (page);
+  return files;
+}
+
+async function loadLibrary() {
+  $('setupMsg').textContent = 'Loading your library…';
+  try {
+    const found = await listFiles("name='flac_library.json' and trashed=false");
+    if (found.length) {
+      const lib = await (await drive(`${API}/${found[0].id}?alt=media`)).json();
+      songs = lib.songs; covers = lib.covers || {};
+    } else {
+      // No index yet: list FLAC files by filename
+      const files = await listFiles("fileExtension='flac' and trashed=false");
+      songs = files.map(f => ({ id: f.id, title: f.name.replace(/\.flac$/i, ''), artist: 'Unknown artist', album: 'Unknown album' }));
+    }
+    $('setup').hidden = true; $('app').hidden = false;
+    render();
+  } catch (e) { $('setupMsg').textContent = e.message; }
+}
+
+function row(title, sub, art, onClick, button) {
+  const el = document.createElement('div'); el.className = 'row';
+  const pic = document.createElement(art ? 'img' : 'div'); pic.className = 'art';
+  if (art) pic.src = art; else pic.textContent = '♪';
+  const info = document.createElement('div'); info.className = 'info';
+  const b = document.createElement('b'); b.textContent = title;
+  const s = document.createElement('small'); s.textContent = sub;
+  info.append(b, s); el.append(pic, info);
+  el.onclick = onClick;
+  if (button) {
+    const btn = document.createElement('button'); btn.textContent = button[0];
+    btn.onclick = e => { e.stopPropagation(); button[1](); };
+    el.append(btn);
+  }
+  return el;
+}
+
+function addToPlaylist(song) {
+  const name = prompt('Add to which playlist?\n' + Object.keys(playlists).join(', '), Object.keys(playlists)[0] || 'Favourites');
+  if (!name) return;
+  if (!Object.hasOwn(playlists, name)) playlists[name] = [];
+  if (!playlists[name].includes(song.id)) playlists[name].push(song.id);
+  store.set('playlists', playlists); render();
+}
+
+function render() {
+  const list = $('list'); list.textContent = '';
+  const q = $('search').value.toLowerCase();
+  const match = s => `${s.title} ${s.artist} ${s.album}`.toLowerCase().includes(q);
+
+  if ((view === 'albums' || view === 'artists') && !filter) {
+    const key = view === 'albums' ? 'album' : 'artist';
+    const groups = new Map();
+    songs.filter(match).forEach(s => groups.set(s[key], [...(groups.get(s[key]) || []), s]));
+    [...groups].sort((a, b) => a[0].localeCompare(b[0])).forEach(([name, items]) =>
+      list.append(row(name, items.length + ' songs', covers[items[0].cover], () => { filter = { key, name }; render(); })));
+  } else if (view === 'playlists' && !filter) {
+    Object.keys(playlists).forEach(name =>
+      list.append(row(name, playlists[name].length + ' songs', null, () => { filter = { name }; render(); },
+        ['✕', () => { if (confirm('Delete playlist "' + name + '"?')) { delete playlists[name]; store.set('playlists', playlists); render(); } }])));
+  } else {
+    let items;
+    if (view === 'queue') items = queue;
+    else if (view === 'playlists') items = (playlists[filter.name] || []).map(id => songs.find(s => s.id === id)).filter(Boolean);
+    else if (filter) items = songs.filter(s => s[filter.key] === filter.name)
+        .sort((a, b) => (a.disc || 1) - (b.disc || 1) || (a.track || 0) - (b.track || 0));
+    else items = [...songs].sort((a, b) => a.title.localeCompare(b.title));
+    items = items.filter(match);
+    items.forEach((s, i) => {
+      const el = row(s.title, `${s.artist} · ${s.album}`, covers[s.cover],
+        () => view === 'queue' ? playAt(queue.indexOf(s)) : startQueue(items, i),
+        ['＋', () => addToPlaylist(s)]);
+      if (queue[pos]?.id === s.id) el.classList.add('playing');
+      list.append(el);
+    });
+  }
+  if (!list.children.length) list.textContent = 'Nothing here yet.';
+}
+
+function mix(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function startQueue(items, i) {
+  queue = shuffle ? [items[i], ...mix(items.filter((_, n) => n !== i))] : [...items];
+  playAt(shuffle ? 0 : i);
+}
+
+function getBlob(song) {
+  if (!cache.has(song.id)) {
+    const p = drive(`${API}/${song.id}?alt=media`).then(r => r.blob())
+      .then(b => URL.createObjectURL(new Blob([b], { type: 'audio/flac' })));
+    p.catch(() => cache.delete(song.id));
+    cache.set(song.id, p);
+  }
+  return cache.get(song.id);
+}
+
+function trimCache() {
+  const keep = new Set([queue[pos]?.id, queue[pos + 1]?.id, queue[pos - 1]?.id]);
+  for (const [id, p] of cache) {
+    if (!keep.has(id)) { cache.delete(id); p.then(URL.revokeObjectURL).catch(() => {}); }
+  }
+}
+
+async function playAt(i) {
+  if (i < 0 || i >= queue.length) return;
+  pos = i;
+  const mine = ++requestNo, song = queue[i];
+  audio.pause(); audio.removeAttribute('src');
+  $('title').textContent = song.title;
+  $('artist').textContent = 'Loading…';
+  render();
+  try {
+    const url = await getBlob(song);
+    if (mine !== requestNo) return;   // user picked another song meanwhile
+    audio.src = url;
+    $('artist').textContent = song.artist;
+    setMediaInfo(song);
+    await audio.play().catch(() => $('artist').textContent = 'Tap ▶ to play');
+    trimCache();
+    if (queue[pos + 1]) getBlob(queue[pos + 1]).catch(() => {});  // preload next
+  } catch (e) { if (mine === requestNo) $('artist').textContent = e.message; }
+}
+
+function next() {
+  if (pos + 1 < queue.length) playAt(pos + 1);
+  else if (repeat) playAt(0);
+}
+function prev() {
+  if (audio.currentTime > 3 || pos <= 0) audio.currentTime = 0;
+  else playAt(pos - 1);
+}
+function toggle() {
+  if (!audio.src) return playAt(pos < 0 ? 0 : pos);
+  audio.paused ? audio.play() : audio.pause();
+}
+
+function setMediaInfo(s) {
+  if (!('mediaSession' in navigator)) return;
+  const art = covers[s.cover];
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: s.title, artist: s.artist, album: s.album,
+    artwork: art ? [{ src: art, sizes: '300x300', type: 'image/jpeg' }] : []
+  });
+  navigator.mediaSession.setActionHandler('play', toggle);
+  navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+  navigator.mediaSession.setActionHandler('nexttrack', next);
+  navigator.mediaSession.setActionHandler('previoustrack', prev);
+}
+
+const clock = t => isFinite(t) ? `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
+audio.ontimeupdate = () => {
+  $('seek').value = audio.duration ? audio.currentTime / audio.duration * 1000 : 0;
+  $('time').textContent = `${clock(audio.currentTime)} / ${clock(audio.duration)}`;
+};
+audio.onplay = () => $('play').textContent = '⏸';
+audio.onpause = () => $('play').textContent = '▶';
+audio.onended = next;
+$('seek').oninput = e => { if (audio.duration) audio.currentTime = e.target.value / 1000 * audio.duration; };
+$('play').onclick = toggle;
+$('next').onclick = next;
+$('prev').onclick = prev;
+$('shuffle').onclick = e => {
+  shuffle = !shuffle; e.target.classList.toggle('on', shuffle);
+  if (shuffle && queue.length) {
+    queue = [...queue.slice(0, pos + 1), ...mix(queue.slice(pos + 1))];
+    if (view === 'queue') render();
+  }
+};
+$('repeat').onclick = e => { repeat = !repeat; e.target.classList.toggle('on', repeat); };
+$('search').oninput = render;
+document.querySelectorAll('[data-view]').forEach(btn => btn.onclick = () => {
+  view = btn.dataset.view; filter = null;
+  document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', b === btn));
+  render();
+});
+</script>
+</body>
+</html>
